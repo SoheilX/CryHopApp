@@ -17,6 +17,15 @@ public class FeedbackActivity extends AppCompatActivity {
     private String selectedLabel    = null;
     private String selectedConf     = null;
 
+    /**
+     * Set of record IDs that were discarded by the user.
+     * Populated by HomeFragment.discardCurrentRecording() before the
+     * alarm even fires — checked here synchronously so the feedback
+     * form never appears for a discarded recording regardless of timing.
+     */
+    public static final java.util.Set<Integer> discardedIds =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -25,10 +34,22 @@ public class FeedbackActivity extends AppCompatActivity {
             @Override public void handleOnBackPressed() { }
         });
 
-        setContentView(R.layout.activity_feedback);
-
         String label = getIntent().getStringExtra(MainActivity.EXTRA_TOP1_LABEL);
         recordId     = getIntent().getIntExtra(FlashActivity.EXTRA_RECORD_ID, -1);
+
+        // Check synchronously whether this recording was discarded.
+        // discardedIds is populated by HomeFragment before am.cancel() is
+        // even called, so this check always wins the race against the alarm.
+        if (recordId != -1 && discardedIds.contains(recordId)) {
+            android.util.Log.d("FeedbackActivity",
+                    "Record " + recordId + " was discarded — skipping feedback.");
+            discardedIds.remove(recordId);
+            finish();
+            return;
+        }
+
+        setContentView(R.layout.activity_feedback);
+
         if (label == null) label = "Unknown";
 
         TextView resultLabel = findViewById(R.id.feedbackResultLabel);

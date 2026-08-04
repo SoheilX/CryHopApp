@@ -76,8 +76,13 @@ public class CryDetector {
 
     //Preprocessing
 
+    private static final double TARGET_RMS   = 1500.0;
+    private static final float  PRE_EMPHASIS = 0.97f;
+
     private static float[][][][] preprocess(short[] raw8k) {
         float[] audio = padOrCrop(raw8k);
+        audio = rmsNormalize(audio);
+        audio = preEmphasis(audio);
         audio = zScore(audio);
         float[] hann = buildHannWindow(N_FFT);
         double[][] mel  = computeMelSpectrogram(audio, hann);
@@ -85,6 +90,29 @@ public class CryDetector {
         double[][] norm = normaliseTo255(db);
         double[][] img  = bicubicResize(norm, IMG_SIZE, IMG_SIZE);
         return toTensor(img);
+    }
+
+    private static float[] rmsNormalize(float[] y) {
+        double sumSq = 0;
+        for (float v : y) sumSq += v * v;
+        double rms = Math.sqrt(sumSq / y.length);
+        if (rms > 1e-6) {
+            double targetRmsFloat = TARGET_RMS / 32768.0;
+            double gain = targetRmsFloat / (rms + 1e-9);
+            gain = Math.min(gain, 10.0);
+            float[] out = new float[y.length];
+            for (int i = 0; i < y.length; i++) out[i] = (float) (y[i] * gain);
+            return out;
+        }
+        return y;
+    }
+
+    private static float[] preEmphasis(float[] y) {
+        float[] out = new float[y.length];
+        out[0] = y[0];
+        for (int i = 1; i < y.length; i++)
+            out[i] = y[i] - PRE_EMPHASIS * y[i - 1];
+        return out;
     }
 
     private static float[] padOrCrop(short[] input) {

@@ -8,8 +8,11 @@
     <string name="status_ready">Ready</string>
     <string name="status_listening">Listening…</string>
     <string name="status_stopped">Stopped</string>
-    <string name="status_recording">Recording 3 s…</string>
+    <string name="status_recording">Recording 30 s…</string>
+    <string name="status_recording_countdown">Recording… %1$ds left</string>
     <string name="status_analysing">Analysing…</string>
+    <string name="status_analysing_countdown">Analysing… %1$ds left — leaning: %2$s (%3$d%%)</string>
+    <string name="status_analysing_countdown_simple">Analysing… %1$ds left</string>
     <string name="status_result_ready">Result ready</string>
     <string name="status_error">Could not classify. Try again.</string>
     <string name="hold_near_baby">Hold near the baby…</string>
@@ -83,6 +86,9 @@
     <string name="btn_belly_pain">🤕  Belly pain / gas (Eairh) — legs pulled up</string>
     <string name="btn_tiredness">😴  Tiredness (Owh) — before sleep</string>
     <string name="btn_not_sure">Not sure</string>
+    <string name="feedback_unsure_question">Any idea what it might have been?</string>
+    <string name="feedback_unsure_hint">Optional — share your guess</string>
+    <string name="btn_continue">Continue</string>
     <string name="btn_conf_high">High — I\'m quite sure</string>
     <string name="btn_conf_medium">Medium — I think so</string>
     <string name="btn_conf_low">Low — just a guess</string>

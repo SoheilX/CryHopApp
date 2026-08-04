@@ -22,19 +22,33 @@ public class CryClassifier {
 
     private static final String[] CODES = {"eairh", "eh", "heh", "neh", "owh"};
 
-    private final Interpreter interpreter;
+    private static final String[] MODEL_FILES = {
+            "model_1.tflite",
+            "model_2.tflite",
+            "model_3.tflite",
+            "model_4.tflite",
+            "model_5.tflite",
+    };
+
+    private final Interpreter[] interpreters;
     private final android.content.Context context;
 
     public CryClassifier(Context context) throws Exception {
         this.context = context;
         Interpreter.Options options = new Interpreter.Options();
         options.setNumThreads(2);
-        interpreter = new Interpreter(loadModelFile(context), options);
+
+        interpreters = new Interpreter[MODEL_FILES.length];
+        for (int i = 0; i < MODEL_FILES.length; i++) {
+            interpreters[i] = new Interpreter(loadModelFile(context, MODEL_FILES[i]), options);
+        }
 
         android.util.Log.d("CryClassifier",
-                "Input  shape: " + Arrays.toString(interpreter.getInputTensor(0).shape()));
+                "Ensemble loaded: " + MODEL_FILES.length + " models");
         android.util.Log.d("CryClassifier",
-                "Output shape: " + Arrays.toString(interpreter.getOutputTensor(0).shape()));
+                "Input  shape: " + Arrays.toString(interpreters[0].getInputTensor(0).shape()));
+        android.util.Log.d("CryClassifier",
+                "Output shape: " + Arrays.toString(interpreters[0].getOutputTensor(0).shape()));
     }
 
     public PredictionResult predict(short[] audioClip) {
@@ -44,9 +58,22 @@ public class CryClassifier {
     }
 
     private float[] runInference(float[][][][] input) {
-        float[][] output = new float[1][LABELS.length];
-        interpreter.run(input, output);
-        return output[0];
+        // Run the same input through all 5 models and average their
+        // softmax probability vectors — this is the ensemble inference
+        // step described in CryHop (Khooyooz et al., ISCAS 2026).
+        float[] averaged = new float[LABELS.length];
+        for (Interpreter interp : interpreters) {
+            float[][] output = new float[1][LABELS.length];
+            interp.run(input, output);
+            for (int i = 0; i < LABELS.length; i++) {
+                averaged[i] += output[0][i];
+            }
+        }
+        // Divide by number of models to get true average
+        for (int i = 0; i < averaged.length; i++) {
+            averaged[i] /= interpreters.length;
+        }
+        return averaged;
     }
 
     private PredictionResult buildResult(float[] probs) {
@@ -70,9 +97,8 @@ public class CryClassifier {
         return new PredictionResult(LABELS[top1], pct1, LABELS[top2], pct2);
     }
 
-    private MappedByteBuffer loadModelFile(Context context) throws Exception {
-        AssetFileDescriptor fd =
-                context.getAssets().openFd("final_vgg16_mic_finetuned_quant.tflite");
+    private MappedByteBuffer loadModelFile(Context context, String filename) throws Exception {
+        AssetFileDescriptor fd = context.getAssets().openFd(filename);
         FileInputStream fis = new FileInputStream(fd.getFileDescriptor());
         FileChannel fc = fis.getChannel();
         MappedByteBuffer buf = fc.map(
@@ -93,7 +119,7 @@ public class CryClassifier {
         new Thread(() -> {
             try {
                 CryClassifier classifier = new CryClassifier(context);
-                android.util.Log.d("AssetTest", "=== STARTING ASSET TEST ===");
+                android.util.Log.d("AssetTest", "=== STARTING ENSEMBLE ASSET TEST (" + MODEL_FILES.length + " models) ===");
 
                 for (int i = 0; i < assets.length; i++) {
                     try {
@@ -111,10 +137,10 @@ public class CryClassifier {
                         android.util.Log.e("AssetTest", names[i] + " FAILED: " + e.getMessage());
                     }
                 }
-                android.util.Log.d("AssetTest", "=== ASSET TEST DONE ===");
+                android.util.Log.d("AssetTest", "=== ENSEMBLE ASSET TEST DONE ===");
 
             } catch (Exception e) {
-                android.util.Log.e("AssetTest", "Classifier init failed: " + e.getMessage());
+                android.util.Log.e("AssetTest", "Ensemble init failed: " + e.getMessage());
             }
         }).start();
     }

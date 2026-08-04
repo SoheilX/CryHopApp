@@ -62,6 +62,18 @@ public class CryRepository {
         executor.execute(() -> dao.updateUserLabel(id, label, confidence));
     }
 
+    /** Fetches a single record synchronously — used to check if a record
+     *  still exists before showing FeedbackActivity for a discarded recording. */
+    public CryRecord getById(int id) {
+        try {
+            return executor.submit(() -> dao.getById(id))
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            android.util.Log.e("CryRepository", "getById failed", e);
+            return null;
+        }
+    }
+
     /** Delete a single recording — removes DB record and WAV file from disk. */
     public void deleteById(int id) {
         executor.execute(() -> {

@@ -18,6 +18,11 @@ import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -25,10 +30,23 @@ import java.util.Map;
  * CryDetectionService — continuously listens to the microphone.
  * Detection strategy:
  *   1. ML gate      — binary CryDetector TFLite model (3 consecutive passes required)
- *   2. Voting window — once cry confirmed, classifies every 2 seconds
- *                      for 10 seconds, votes on the most frequent result
+ *   2. Voting window — once cry confirmed, classifies every 5 seconds
+ *                      for 30 seconds, votes on the most frequent result
+ * The full 30-second window is also saved as a WAV file (16kHz) and linked
+ * to the CryRecord via updateAudioPath(), matching the manual record button's format.
  */
 public class CryDetectionService extends Service {
+
+    /** Added to ACTION_CRY_RESULT broadcasts so HomeFragment can distinguish
+     *  a live interim vote (during the 30s window) from the final winner. */
+    public static final String EXTRA_IS_FINAL     = "is_final";
+    public static final String EXTRA_SECONDS_LEFT = "seconds_left";
+
+    /** Sent as the Intent action when the manual record button should trigger
+     *  an immediate 30s voting window, bypassing the ML cry/no-cry gate.
+     *  Runs through this foreground service so recording survives the app
+     *  losing foreground state (e.g. user presses Home). */
+    public static final String ACTION_MANUAL_TRIGGER = "de.uhd.ifi.babycryclassifier.MANUAL_TRIGGER";
 
     private static final String CHANNEL_ID          = "CryDetectionChannel";
     private static final int    NOTIF_ID             = 1;
@@ -41,8 +59,8 @@ public class CryDetectionService extends Service {
     //private static final int    REQUIRED_LOUD_CHUNKS = 2;
     private static final int    ML_CHECK_INTERVAL    = 1;
 
-    private static final int    VOTING_WINDOW_MS     = 10_000;
-    private static final int    VOTING_INTERVAL_MS   = 2_000;
+    private static final int    VOTING_WINDOW_MS     = 30_000;
+    private static final int    VOTING_INTERVAL_MS   = 5_000;
 
     // ── Normalization constants
     // Target RMS level:  matches approximate RMS of Dunstan training clips.
@@ -54,7 +72,8 @@ public class CryDetectionService extends Service {
 
     private AudioRecord      audioRecord;
     private volatile boolean isListening   = false;
-    private volatile boolean isVoting      = false;  // true during voting window
+    private volatile boolean isVoting      = false;  // true during voting window AND the post-result cooldown
+    private volatile boolean isVotingActive = false; // true ONLY while a voting window is actually running
 
     // Ring buffer holds 48kHz samples
     private final short[] ringBuffer = new short[CLIP_SAMPLES * 3]; // 144000 samples at 48kHz
@@ -67,6 +86,11 @@ public class CryDetectionService extends Service {
 
     private CryDetector           cryDetector;
     private PowerManager.WakeLock wakeLock;
+
+    // Accumulates the FULL voting-window audio (48kHz) for saving to disk.
+    // Separate from ringBuffer, which only ever holds a short rolling snapshot.
+    private final java.util.List<short[]> fullClipChunks = new java.util.ArrayList<>();
+    private volatile boolean isAccumulating = false;
 
     @Override
     public void onCreate() {
@@ -94,6 +118,33 @@ public class CryDetectionService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_MANUAL_TRIGGER.equals(intent.getAction())) {
+            // Manual triggers only need to avoid overlapping an ACTUALLY-running
+            // voting window — they deliberately bypass the post-result cooldown
+            // that exists only to stop the automatic ML gate from immediately
+            // re-firing on the tail of the same cry.
+            if (!isVotingActive) {
+                new Thread(() -> {
+                    // Wait until the ring buffer has at least one full 3s
+                    // snapshot of real audio before starting the voting window
+                    // (it may have just been created and still be empty).
+                    long waitStart = System.currentTimeMillis();
+                    while (!ringFilled && ringIndex < CLIP_SAMPLES
+                            && System.currentTimeMillis() - waitStart < 5000) {
+                        try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+                    }
+                    isVoting = true;
+                    isVotingActive = true;
+                    isAccumulating = true;
+                    synchronized (fullClipChunks) { fullClipChunks.clear(); }
+                    mlCheckCounter = 0;
+                    short[] firstClip = drainRingBuffer();
+                    startVotingWindow(firstClip, true);
+                }, "manual-trigger-thread").start();
+            } else {
+                android.util.Log.w("CryDetection", "Manual trigger ignored — voting window already running");
+            }
+        }
         return START_STICKY;
     }
 
@@ -163,6 +214,14 @@ public class CryDetectionService extends Service {
                 if (read <= 0) continue;
                 writeToRingBuffer(buffer, read);  // always keep ring buffer fresh
 
+                if (isAccumulating) {
+                    short[] chunk = new short[read];
+                    System.arraycopy(buffer, 0, chunk, 0, read);
+                    synchronized (fullClipChunks) {
+                        fullClipChunks.add(chunk);
+                    }
+                }
+
                 if (isVoting) continue;  // skip gate checks during voting window
 
                 // Gate 1: energy
@@ -209,10 +268,13 @@ public class CryDetectionService extends Service {
                 // Set isVoting so recording thread keeps filling ring buffer
                 // but skips gate checks
                 isVoting = true;
+                isVotingActive = true;
+                isAccumulating = true;
+                synchronized (fullClipChunks) { fullClipChunks.clear(); }
                 //loudChunkCounter = 0;
                 mlCheckCounter   = 0;
                 final short[] firstClip = clip;
-                new Thread(() -> startVotingWindow(firstClip), "voting-thread").start();
+                new Thread(() -> startVotingWindow(firstClip, false), "voting-thread").start();
             }
         }, "recording-thread").start();
     }
@@ -275,6 +337,68 @@ public class CryDetectionService extends Service {
         return out;
     }
 
+    // ── Full-window audio accumulation (for saving the entire 30s capture)
+
+    /** Flattens the list of raw 48kHz chunks collected during the voting window into one array. */
+    private short[] flattenAccumulatedChunks() {
+        synchronized (fullClipChunks) {
+            int total = 0;
+            for (short[] c : fullClipChunks) total += c.length;
+            short[] out = new short[total];
+            int pos = 0;
+            for (short[] c : fullClipChunks) {
+                System.arraycopy(c, 0, out, pos, c.length);
+                pos += c.length;
+            }
+            fullClipChunks.clear();
+            return out;
+        }
+    }
+
+    /**
+     * Saves a 16-bit PCM short[] as a WAV file in internal storage.
+     * Mirrors HomeFragment.saveAudioToFile() so both recording paths
+     * produce identically-formatted files.
+     * Returns the absolute file path, or null if saving failed.
+     */
+    private String saveAudioToFile(short[] pcm, long timestamp) {
+        File dir = new File(getFilesDir(), "cry_recordings");
+        if (!dir.exists() && !dir.mkdirs()) return null;
+
+        File file = new File(dir, "cry_" + timestamp + ".wav");
+        int dataSize   = pcm.length * 2;          // 2 bytes per short
+        int headerSize = 44;
+        int totalSize  = headerSize + dataSize;
+
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            ByteBuffer header = ByteBuffer.allocate(headerSize).order(ByteOrder.LITTLE_ENDIAN);
+            header.put(new byte[]{'R','I','F','F'});
+            header.putInt(totalSize - 8);
+            header.put(new byte[]{'W','A','V','E'});
+            header.put(new byte[]{'f','m','t',' '});
+            header.putInt(16);
+            header.putShort((short) 1);  // PCM format
+            header.putShort((short) 1);  // mono
+            header.putInt(MODEL_SAMPLE_RATE);
+            header.putInt(MODEL_SAMPLE_RATE * 2); // byte rate
+            header.putShort((short) 2);  // block align
+            header.putShort((short) 16); // bits per sample
+            header.put(new byte[]{'d','a','t','a'});
+            header.putInt(dataSize);
+            fos.write(header.array());
+
+            ByteBuffer samples = ByteBuffer.allocate(dataSize).order(ByteOrder.LITTLE_ENDIAN);
+            for (short s : pcm) samples.putShort(s);
+            fos.write(samples.array());
+
+            android.util.Log.d("CryDetection", "Full 30s audio saved: " + file.getAbsolutePath());
+            return file.getAbsolutePath();
+        } catch (IOException e) {
+            android.util.Log.e("CryDetection", "Failed to save full audio", e);
+            return null;
+        }
+    }
+
     // ── Ring buffer
 
     private void writeToRingBuffer(short[] src, int len) {
@@ -324,7 +448,7 @@ public class CryDetectionService extends Service {
 //   3. The record id is passed through to FlashActivity → FeedbackActivity
 //      so the 5-minute feedback answer can be saved to the right row
 
-    private void startVotingWindow(short[] firstClip) {
+    private void startVotingWindow(short[] firstClip, boolean skipFirstVote) {
         updateNotification("Cry detected! Analysing…");
         long windowStart = System.currentTimeMillis();
         long detectedAt  = windowStart;
@@ -337,20 +461,42 @@ public class CryDetectionService extends Service {
             classifier = new CryClassifier(this);
         } catch (Exception e) {
             android.util.Log.e("CryDetection", "Failed to load classifier", e);
-            //isVoting = false;
+            isVoting = false;
+            isVotingActive = false;
+            isAccumulating = false;
+            synchronized (fullClipChunks) { fullClipChunks.clear(); }
+            // Let HomeFragment know this attempt failed so it can re-enable its UI
+            // instead of staying stuck waiting for a result that will never arrive.
+            Intent failIntent = new Intent(MainActivity.ACTION_CRY_RESULT);
+            failIntent.putExtra(EXTRA_IS_FINAL, true);
+            failIntent.putExtra(MainActivity.EXTRA_TOP1_LABEL, "Unknown");
+            failIntent.putExtra(MainActivity.EXTRA_TOP1_PERCENT, 0);
+            failIntent.putExtra(FlashActivity.EXTRA_RECORD_ID, -1);
+            sendBroadcast(failIntent);
             return;
         }
 
-        // Classify first clip immediately
-        classifyAndVote(firstClip, classifier, votes, totalPct);
+        // For manual triggers, skip classifying the immediate first clip — it's
+        // whatever was sitting in the ring buffer the instant the button was
+        // pressed, likely silence/ambient noise before the baby is actually
+        // crying, which produces an arbitrary low-confidence first vote. Wait
+        // for one full interval of real capture before the first classification.
+        if (!skipFirstVote) {
+            classifyAndVote(firstClip, classifier, votes, totalPct, windowStart);
+        }
 
-        // Classify every 2 seconds for 10-second window
+        // Classify every 5 seconds for the 30-second window
         while (System.currentTimeMillis() - windowStart < VOTING_WINDOW_MS) {
             try { Thread.sleep(VOTING_INTERVAL_MS); } catch (InterruptedException ignored) {}
             if (System.currentTimeMillis() - windowStart >= VOTING_WINDOW_MS) break;
             short[] clip = drainRingBuffer();
-            classifyAndVote(clip, classifier, votes, totalPct);
+            classifyAndVote(clip, classifier, votes, totalPct, windowStart);
         }
+
+        // Stop accumulating and grab the full-window audio (48kHz) for saving
+        isAccumulating = false;
+        isVotingActive = false; // the actual 30s window is done — cooldown (isVoting) continues separately
+        short[] fullClip48k = flattenAccumulatedChunks();
 
         // Find winner
         String winner     = findWinner(votes);
@@ -376,7 +522,11 @@ public class CryDetectionService extends Service {
                             .insertForId(new CryRecord(detectedAt, winner, confidence, second, secondPct,
                                     prefs.getString(MainActivity.KEY_PARTICIPANT_ID, "unknown"),
                                     prefs.getString(MainActivity.KEY_BABY_ID, "unknown")));
-            recordId = future.get().intValue();
+            // Bounded wait — a DB insert should take milliseconds. Without a
+            // timeout here, any stall on the executor thread would silently
+            // freeze this whole method forever, with no final result ever
+            // broadcast and the UI stuck on its last "Xs left" countdown.
+            recordId = future.get(10, java.util.concurrent.TimeUnit.SECONDS).intValue();
             // Stamp session-level baby info
             String babyAge  = prefs.getString(MainActivity.KEY_BABY_AGE, null);
             String famLang  = prefs.getString(MainActivity.KEY_FAMILY_LANGUAGE, null);
@@ -385,7 +535,19 @@ public class CryDetectionService extends Service {
                         .updateBabyInfo(recordId, babyAge, famLang);
             }
         } catch (Exception e) {
-            android.util.Log.e("CryDetection", "DB insert failed", e);
+            android.util.Log.e("CryDetection", "DB insert failed or timed out", e);
+            // recordId stays -1 — the final broadcast below still fires regardless,
+            // so the UI always gets unstuck even if the DB write failed.
+        }
+
+        // ── Save the full voting-window audio (downsampled to 16kHz) as a WAV file
+        if (recordId != -1 && fullClip48k.length > 0) {
+            short[] fullClip16k = downsampleTo16k(fullClip48k);
+            String audioPath = saveAudioToFile(fullClip16k, detectedAt);
+            if (audioPath != null) {
+                CryRepository.getInstance(getApplicationContext())
+                        .updateAudioPath(recordId, audioPath);
+            }
         }
 
         // ── Broadcast result to HomeFragment for in-screen overlay
@@ -395,6 +557,7 @@ public class CryDetectionService extends Service {
         resultIntent.putExtra(MainActivity.EXTRA_TOP2_LABEL,   second);
         resultIntent.putExtra(MainActivity.EXTRA_TOP2_PERCENT, secondPct);
         resultIntent.putExtra(FlashActivity.EXTRA_RECORD_ID,   recordId);
+        resultIntent.putExtra(EXTRA_IS_FINAL, true);
         sendBroadcast(resultIntent);
 
         updateNotification("Baby is crying: " + winner + " (" + confidence + "%)");
@@ -409,7 +572,8 @@ public class CryDetectionService extends Service {
     private void classifyAndVote(short[] clip,
                                  CryClassifier classifier,
                                  Map<String, Integer> votes,
-                                 Map<String, Integer> totalPct) {
+                                 Map<String, Integer> totalPct,
+                                 long windowStart) {
         try {
             CryClassifier.PredictionResult result = classifier.predict(clip);
             votes.merge(result.top1Label, 1, Integer::sum);
@@ -423,17 +587,19 @@ public class CryDetectionService extends Service {
             int    secondPct     = totalVotes > 0
                     ? Math.round((float) votes.getOrDefault(second, 0) / totalVotes * 100) : 0;
 
+            int elapsedMs    = (int) (System.currentTimeMillis() - windowStart);
+            int secondsLeft  = Math.max(0, (VOTING_WINDOW_MS - elapsedMs) / 1000);
+
             android.util.Log.d("CryDetection",
                     "Vote " + totalVotes + ": " + result.top1Label
-                            + " → leader: " + currentLeader + " (" + leaderPct + "%)");
+                            + " → leader: " + currentLeader + " (" + leaderPct + "%) "
+                            + secondsLeft + "s left");
 
-            broadcastResult(currentLeader, leaderPct, second, secondPct);
+            broadcastInterimResult(currentLeader, leaderPct, second, secondPct, secondsLeft);
 
         } catch (Exception e) {
             android.util.Log.e("CryDetection", "Classification failed", e);
         }
-        android.util.Log.d("CryDetection", "classifyAndVote called, votes so far: " + votes.size());
-        android.util.Log.d("CryDetection", "Voting loop iteration");
     }
 
     private String findWinner(Map<String, Integer> votes) {
@@ -451,12 +617,14 @@ public class CryDetectionService extends Service {
                 .orElse("Unknown");
     }
 
-    private void broadcastResult(String top1, int pct1, String top2, int pct2) {
+    private void broadcastInterimResult(String top1, int pct1, String top2, int pct2, int secondsLeft) {
         Intent broadcast = new Intent(MainActivity.ACTION_CRY_RESULT);
         broadcast.putExtra(MainActivity.EXTRA_TOP1_LABEL,   top1);
         broadcast.putExtra(MainActivity.EXTRA_TOP1_PERCENT, pct1);
         broadcast.putExtra(MainActivity.EXTRA_TOP2_LABEL,   top2);
         broadcast.putExtra(MainActivity.EXTRA_TOP2_PERCENT, pct2);
+        broadcast.putExtra(EXTRA_IS_FINAL,     false);
+        broadcast.putExtra(EXTRA_SECONDS_LEFT, secondsLeft);
         sendBroadcast(broadcast);
     }
 

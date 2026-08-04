@@ -8,8 +8,11 @@
     <string name="status_ready">Bereit</string>
     <string name="status_listening">Zuhören…</string>
     <string name="status_stopped">Gestoppt</string>
-    <string name="status_recording">Aufnahme 3 s…</string>
+    <string name="status_recording">Aufnahme 30 s…</string>
+    <string name="status_recording_countdown">Aufnahme… noch %1$ds</string>
     <string name="status_analysing">Analyse…</string>
+    <string name="status_analysing_countdown">Analyse… noch %1$ds — Tendenz: %2$s (%3$d%%)</string>
+    <string name="status_analysing_countdown_simple">Analyse… noch %1$ds</string>
     <string name="status_result_ready">Ergebnis bereit</string>
     <string name="status_error">Konnte nicht klassifizieren. Erneut versuchen.</string>
     <string name="hold_near_baby">Nah ans Baby halten…</string>
@@ -83,6 +86,9 @@
     <string name="btn_belly_pain">🤕  Bauchschmerzen / Gas (Eairh) — Beine angezogen</string>
     <string name="btn_tiredness">😴  Müdigkeit (Owh) — vor dem Schlafen</string>
     <string name="btn_not_sure">Nicht sicher</string>
+    <string name="feedback_unsure_question">Haben Sie eine Vermutung, was es war?</string>
+    <string name="feedback_unsure_hint">Optional — teilen Sie Ihre Vermutung mit</string>
+    <string name="btn_continue">Weiter</string>
     <string name="btn_conf_high">Hoch — ich bin ziemlich sicher</string>
     <string name="btn_conf_medium">Mittel — ich glaube schon</string>
     <string name="btn_conf_low">Niedrig — nur eine Vermutung</string>

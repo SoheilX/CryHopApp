@@ -2,7 +2,10 @@ package de.uhd.ifi.babycryclassifier;
 
 import android.Manifest;
 import android.app.AlarmManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
@@ -34,6 +37,24 @@ public class MainActivity extends AppCompatActivity {
     public static final String KEY_FAMILY_LANGUAGE = "family_language";
 
     private static final int PERMISSION_REQUEST_CODE = 100;
+
+    // Registered for the lifetime of the Activity (not the HomeFragment), so a
+    // cry result is never silently dropped just because the user switched to
+    // the History tab — loadFragment() replaces HomeFragment entirely on every
+    // tab switch, which would otherwise lose any in-progress recording state.
+    private final BroadcastReceiver cryResultReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!ACTION_CRY_RESULT.equals(intent.getAction())) return;
+            Fragment frag = getSupportFragmentManager().findFragmentById(R.id.fragmentContainer);
+            if (frag instanceof HomeFragment) {
+                ((HomeFragment) frag).onCryResult(intent);
+            }
+            // If HomeFragment isn't currently visible, the result is still safely
+            // saved to the database by CryDetectionService — HomeFragment will
+            // simply show the latest state next time it's recreated.
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,6 +100,23 @@ public class MainActivity extends AppCompatActivity {
             }
             return false;
         });
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        IntentFilter filter = new IntentFilter(ACTION_CRY_RESULT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(cryResultReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(cryResultReceiver, filter);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        unregisterReceiver(cryResultReceiver);
     }
 
     /**

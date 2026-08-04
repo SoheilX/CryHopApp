@@ -2,15 +2,10 @@ package de.uhd.ifi.babycryclassifier;
 
 import android.Manifest;
 import android.app.AlarmManager;
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -37,7 +32,7 @@ import java.nio.ByteOrder;
 public class HomeFragment extends Fragment {
 
     private static final int  SAMPLE_RATE      = 16_000;
-    private static final int  RECORD_SECONDS   = 3;
+    private static final int  RECORD_SECONDS   = 30;
     private static final int  RECORD_SAMPLES   = SAMPLE_RATE * RECORD_SECONDS;
     private static final long OVERLAY_DURATION = 6_000;   // ms to show overlay
     private static final long FEEDBACK_DELAY   = 10 * 1_000;
@@ -77,28 +72,68 @@ public class HomeFragment extends Fragment {
     private int    pendingRecordId   = -1;
     private String pendingAudioPath  = null;
 
+    // Tracks when the currently-visible flash overlay should auto-dismiss.
+    // Used to recover if the scheduled dismiss callback gets dropped
+    // (e.g. fragment paused mid-overlay), so it never gets stuck on screen.
+    private long overlayDismissAtMs = -1;
+
     private boolean serviceRunning = false;
     private boolean isRecording    = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private final BroadcastReceiver cryResultReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            if (!MainActivity.ACTION_CRY_RESULT.equals(intent.getAction())) return;
-            String top1Label   = intent.getStringExtra(MainActivity.EXTRA_TOP1_LABEL);
-            int    top1Percent = intent.getIntExtra(MainActivity.EXTRA_TOP1_PERCENT, 0);
-            String top2Label   = intent.getStringExtra(MainActivity.EXTRA_TOP2_LABEL);
-            int    top2Percent = intent.getIntExtra(MainActivity.EXTRA_TOP2_PERCENT, 0);
-            int    recordId    = intent.getIntExtra(FlashActivity.EXTRA_RECORD_ID, -1);
+    /**
+     * Called by MainActivity (which owns the long-lived broadcast receiver)
+     * whenever a cry result arrives, whether interim or final. Routing through
+     * MainActivity means results are never dropped just because the user
+     * switched tabs — loadFragment() replaces this fragment entirely on every
+     * tab switch, so a fragment-owned receiver would otherwise miss broadcasts
+     * that arrive while History is showing.
+     */
+    public void onCryResult(Intent intent) {
+        if (!isAdded() || getView() == null) return; // fragment not currently attached/visible
 
+        String top1Label   = intent.getStringExtra(MainActivity.EXTRA_TOP1_LABEL);
+        int    top1Percent = intent.getIntExtra(MainActivity.EXTRA_TOP1_PERCENT, 0);
+        String top2Label   = intent.getStringExtra(MainActivity.EXTRA_TOP2_LABEL);
+        int    top2Percent = intent.getIntExtra(MainActivity.EXTRA_TOP2_PERCENT, 0);
+        int    recordId    = intent.getIntExtra(FlashActivity.EXTRA_RECORD_ID, -1);
+        boolean isFinal    = intent.getBooleanExtra(CryDetectionService.EXTRA_IS_FINAL, true);
+
+        if (!isFinal) {
+            // Interim vote during the 30s window — update the white results
+            // card live (matches the original voting-window behavior), plus
+            // a simple countdown in the status pill. Keep the screen on for
+            // the whole window regardless of which path triggered it (manual
+            // button already sets this in recordAndClassify(), but background
+            // auto-detection only reaches here once a cry is actually detected).
+            setKeepScreenOn(true);
+            int secondsLeft = intent.getIntExtra(CryDetectionService.EXTRA_SECONDS_LEFT, 0);
             showResult(top1Label, top1Percent, top2Label, top2Percent);
-            showFlashOverlay(top1Label, top1Percent, top2Label, top2Percent);
-            scheduleFeedbackAlarm(top1Label, recordId);
-            serviceRunning = false;
-            updateListeningButtons();
+            if (statusText != null) {
+                statusText.setText(getString(R.string.status_analysing_countdown_simple, secondsLeft));
+            }
+            return;
         }
-    };
+
+        showResult(top1Label, top1Percent, top2Label, top2Percent);
+        showFlashOverlay(top1Label, top1Percent, top2Label, top2Percent);
+        scheduleFeedbackAlarm(top1Label, recordId);
+        setKeepScreenOn(false);
+
+        // Reset whichever path triggered this (manual button or auto-listen) —
+        // resetting the inactive one is harmless.
+        serviceRunning = false;
+        updateListeningButtons();
+
+        if (isRecording) {
+            isRecording = false;
+            recordButton.setEnabled(true);
+            recordButton.setBackgroundTintList(
+                    android.content.res.ColorStateList.valueOf(0xFFEF4444));
+            recordHintText.setText(getString(R.string.record_hint));
+        }
+    }
 
     @Nullable @Override
     public View onCreateView(@NonNull LayoutInflater inflater,
@@ -160,20 +195,23 @@ public class HomeFragment extends Fragment {
     @Override
     public void onResume() {
         super.onResume();
-        IntentFilter filter = new IntentFilter(MainActivity.ACTION_CRY_RESULT);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requireContext().registerReceiver(cryResultReceiver, filter,
-                    Context.RECEIVER_EXPORTED);
-        } else {
-            requireContext().registerReceiver(cryResultReceiver, filter);
-        }
         checkPendingFeedback();
+
+        // Recover from a stuck overlay: if its scheduled dismiss time has
+        // already passed (the delayed callback was dropped while paused),
+        // dismiss it now instead of leaving it stuck on screen.
+        if (overlayDismissAtMs != -1 && System.currentTimeMillis() >= overlayDismissAtMs) {
+            hideFlashOverlay();
+        } else if (overlayDismissAtMs != -1) {
+            // Still time left — reschedule the remaining duration
+            long remaining = overlayDismissAtMs - System.currentTimeMillis();
+            handler.postDelayed(this::hideFlashOverlayIfDue, Math.max(0, remaining));
+        }
     }
 
     @Override
     public void onPause() {
         super.onPause();
-        requireContext().unregisterReceiver(cryResultReceiver);
         handler.removeCallbacksAndMessages(null);
     }
 
@@ -206,7 +244,7 @@ public class HomeFragment extends Fragment {
                         serviceRunning ? 0xFFEF4444 : 0xFFCBD5E1));
     }
 
-    // ─── Record + classify + overlay flash
+    // ─── Record + vote + classify + overlay flash
 
     private void recordAndClassify() {
         if (isRecording) return;
@@ -223,110 +261,34 @@ public class HomeFragment extends Fragment {
         recordButton.setEnabled(false);
         recordButton.setBackgroundTintList(
                 android.content.res.ColorStateList.valueOf(0xFFB91C1C));
-        statusText.setText(getString(R.string.status_recording));
+        statusText.setText(getString(R.string.status_recording_countdown, RECORD_SECONDS));
         recordHintText.setText(getString(R.string.hold_near_baby));
         clearResults();
+        setKeepScreenOn(true);
 
-        new Thread(() -> {
-            int bufSize = Math.max(
-                    AudioRecord.getMinBufferSize(SAMPLE_RATE,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT),
-                    RECORD_SAMPLES * 2);
+        // Delegate to CryDetectionService — it's a foreground service, so the
+        // 30s recording + voting window survives the app losing foreground
+        // (e.g. user presses Home), unlike a plain background Thread here.
+        Intent triggerIntent = new Intent(requireContext(), CryDetectionService.class);
+        triggerIntent.setAction(CryDetectionService.ACTION_MANUAL_TRIGGER);
+        ContextCompat.startForegroundService(requireContext(), triggerIntent);
 
-            AudioRecord recorder = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, bufSize);
+        // isRecording is cleared when the final result broadcast arrives
+        // (see cryResultReceiver) — recordButton is re-enabled there too,
+        // and setKeepScreenOn(false) is called there as well.
+    }
 
-            short[] clip = new short[RECORD_SAMPLES];
-            int pos = 0;
-            recorder.startRecording();
-            while (pos < RECORD_SAMPLES) {
-                int read = recorder.read(clip, pos, RECORD_SAMPLES - pos);
-                if (read > 0) pos += read;
-            }
-            recorder.stop();
-            recorder.release();
-
-            if (getActivity() != null) {
-                getActivity().runOnUiThread(() -> statusText.setText(getString(R.string.status_analysing)));
-            }
-
-            clip = CryDetectionService.rmsNormalize(clip);
-            clip = CryDetectionService.preEmphasis(clip);
-            final short[] processedClip = clip;
-
-            CryClassifier.PredictionResult result = null;
-            try {
-                CryClassifier classifier = new CryClassifier(requireContext());
-                result = classifier.predict(clip);
-            } catch (Exception e) {
-                android.util.Log.e("HomeFragment", "Classification error", e);
-            }
-
-            final CryClassifier.PredictionResult finalResult = result;
-            if (getActivity() != null) {
-                getActivity().runOnUiThread(() -> {
-                    isRecording = false;
-                    recordButton.setEnabled(true);
-                    recordButton.setBackgroundTintList(
-                            android.content.res.ColorStateList.valueOf(0xFFEF4444));
-                    recordHintText.setText(getString(R.string.record_hint));
-
-                    if (finalResult != null) {
-                        showResult(finalResult.top1Label, finalResult.top1Percent,
-                                finalResult.top2Label, finalResult.top2Percent);
-                        showFlashOverlay(finalResult.top1Label, finalResult.top1Percent,
-                                finalResult.top2Label, finalResult.top2Percent);
-
-                        // Save to DB, save audio file, schedule feedback
-                        new Thread(() -> {
-                            try {
-                                long timestamp = System.currentTimeMillis();
-                                CryRepository repo = new CryRepository(requireContext());
-                                SharedPreferences prefs = requireContext()
-                                        .getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE);
-                                String participantId = prefs.getString(MainActivity.KEY_PARTICIPANT_ID, "unknown");
-                                String babyId        = prefs.getString(MainActivity.KEY_BABY_ID, "unknown");
-                                String babyAge       = prefs.getString(MainActivity.KEY_BABY_AGE, null);
-                                String familyLang    = prefs.getString(MainActivity.KEY_FAMILY_LANGUAGE, null);
-                                long recordId = repo.insertForId(
-                                        new CryRecord(timestamp,
-                                                finalResult.top1Label, finalResult.top1Percent,
-                                                finalResult.top2Label, finalResult.top2Percent,
-                                                participantId, babyId)).get();
-                                // Stamp session-level baby info
-                                if (babyAge != null || familyLang != null) {
-                                    repo.updateBabyInfo((int) recordId, babyAge, familyLang);
-                                }
-
-                                // Save WAV file and store path in DB
-                                String audioPath = saveAudioToFile(processedClip, timestamp);
-                                if (audioPath != null) {
-                                    repo.updateAudioPath((int) recordId, audioPath);
-                                }
-
-                                // Store pending info so discard button can clean up
-                                if (getActivity() != null) {
-                                    final int finalRecordId = (int) recordId;
-                                    final String finalAudioPath = audioPath;
-                                    getActivity().runOnUiThread(() -> {
-                                        pendingRecordId  = finalRecordId;
-                                        pendingAudioPath = finalAudioPath;
-                                        scheduleFeedbackAlarm(finalResult.top1Label, finalRecordId);
-                                    });
-                                }
-                            } catch (Exception e) {
-                                android.util.Log.e("HomeFragment", "DB insert error", e);
-                            }
-                        }).start();
-                    } else {
-                        statusText.setText(getString(R.string.status_error));
-                    }
-                });
-            }
-        }, "record-classify-thread").start();
+    /** Keeps the screen awake while actively recording/classifying so the
+     *  countdown and live results stay visible without the screen dimming. */
+    private void setKeepScreenOn(boolean keepOn) {
+        if (getActivity() == null) return;
+        if (keepOn) {
+            getActivity().getWindow().addFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getActivity().getWindow().clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     // ─── Flash overlay
@@ -402,21 +364,33 @@ public class HomeFragment extends Fragment {
         flashOverlay.setVisibility(View.VISIBLE);
         flashOverlay.animate().alpha(1f).setDuration(200).start();
 
-        handler.postDelayed(() -> {
-            if (flashOverlay != null) {
-                flashOverlay.animate().alpha(0f).setDuration(300)
-                        .withEndAction(() -> {
-                            flashOverlay.setVisibility(View.GONE);
-                            // Restore bottom nav bar
-                            if (getActivity() != null) {
-                                com.google.android.material.bottomnavigation.BottomNavigationView bnv =
-                                        getActivity().findViewById(R.id.bottomNav);
-                                if (bnv != null) bnv.setVisibility(View.VISIBLE);
-                            }
-                        })
-                        .start();
-            }
-        }, OVERLAY_DURATION);
+        overlayDismissAtMs = System.currentTimeMillis() + OVERLAY_DURATION;
+        handler.postDelayed(this::hideFlashOverlayIfDue, OVERLAY_DURATION);
+    }
+
+    /** Fades out and hides the flash overlay, restoring the bottom nav bar. */
+    private void hideFlashOverlay() {
+        if (flashOverlay == null) return;
+        overlayDismissAtMs = -1;
+        flashOverlay.animate().alpha(0f).setDuration(300)
+                .withEndAction(() -> {
+                    flashOverlay.setVisibility(View.GONE);
+                    if (getActivity() != null) {
+                        com.google.android.material.bottomnavigation.BottomNavigationView bnv =
+                                getActivity().findViewById(R.id.bottomNav);
+                        if (bnv != null) bnv.setVisibility(View.VISIBLE);
+                    }
+                })
+                .start();
+    }
+
+    /** Only dismisses if the overlay is still the one that scheduled this call
+     *  (guards against a stale callback firing after a newer overlay started). */
+    private void hideFlashOverlayIfDue() {
+        if (overlayDismissAtMs != -1 && flashOverlay != null
+                && flashOverlay.getVisibility() == View.VISIBLE) {
+            hideFlashOverlay();
+        }
     }
 
     // ─── Feedback prompt
@@ -487,6 +461,14 @@ public class HomeFragment extends Fragment {
     private void discardCurrentRecording() {
         handler.removeCallbacksAndMessages(null);
 
+        // Mark this ID as discarded FIRST — before anything else.
+        // FeedbackActivity checks this set synchronously in onCreate(),
+        // so even if the alarm fires before am.cancel() takes effect,
+        // the feedback form will never appear for a discarded recording.
+        if (pendingRecordId != -1) {
+            FeedbackActivity.discardedIds.add(pendingRecordId);
+        }
+
         if (pendingRecordId != -1) {
             Intent alarmIntent = new Intent(requireContext(), FeedbackAlarmReceiver.class);
             android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(
@@ -513,18 +495,9 @@ public class HomeFragment extends Fragment {
 
         pendingRecordId  = -1;
         pendingAudioPath = null;
+        overlayDismissAtMs = -1;
+        hideFlashOverlay();
 
-        if (flashOverlay != null) {
-            flashOverlay.animate().alpha(0f).setDuration(200)
-                    .withEndAction(() -> {
-                        flashOverlay.setVisibility(View.GONE);
-                        if (getActivity() != null) {
-                            com.google.android.material.bottomnavigation.BottomNavigationView bnv =
-                                    getActivity().findViewById(R.id.bottomNav);
-                            if (bnv != null) bnv.setVisibility(View.VISIBLE);
-                        }
-                    }).start();
-        }
         android.widget.Toast.makeText(requireContext(),
                 getString(R.string.recording_discarded), android.widget.Toast.LENGTH_SHORT).show();
     }
